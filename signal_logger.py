@@ -7,7 +7,7 @@ Logs every signal (TRADE/WAIT/NO_TRADE) and auto-updates exit results.
 import csv
 import os
 import time
-from datetime import datetime
+import config
 
 LOG_FILE = "data/signals.csv"
 
@@ -63,7 +63,7 @@ def log_signal(signal, nifty_spot, trade_id=None):
             decision = rec
 
     row = {
-        "timestamp":    datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "timestamp":    config.now_ist().strftime("%Y-%m-%d %H:%M:%S"),
         "trade_id":     trade_id or "",
         "nifty_spot":   nifty_spot,
         "decision":     decision,

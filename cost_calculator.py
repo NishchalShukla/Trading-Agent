@@ -87,10 +87,10 @@ def can_afford(premium, lot_size, budget, num_lots=1):
 
 def determine_probe_lots(premium, lot_size, budget, confidence="Medium"):
     """
-    CONFIDENCE-SCALED POSITION SIZING:
-    - Low confidence:    use max 10% of budget
-    - Medium confidence: use max 20% of budget
-    - High confidence:   use max 35% of budget
+    CONFIDENCE-SCALED POSITION SIZING (configured via config.CONFIDENCE_ALLOCATION):
+      - Low confidence:    up to 15% of budget
+      - Medium confidence: up to 30% of budget
+      - High confidence:   up to 50% of budget
     Always minimum 1 lot if affordable at all. Capped at 10 lots as a hard safety limit.
     """
     check_1 = can_afford(premium, lot_size, budget, 1)

@@ -1,39 +1,45 @@
+"""
+agents/trade_agent.py
+Senior Trade Synthesis Agent — evaluates technical indicators, macro cues,
+optional specialist analyst desk reports, and a pre-filtered shortlist of
+liquid, affordable Greek-enriched option contracts to emit a single clear
+decision: TRADE, WAIT, or NO_TRADE.
+"""
+
 import json
 from together import Together
 import config
 from cost_calculator import determine_probe_lots, can_afford
 from greeks_calculator import enrich_chain_with_greeks
 
-SYSTEM_PROMPT = """You are an expert Nifty 50 F&O research analyst. Analyze ALL provided data and give ONE clear decision.
+SYSTEM_PROMPT = """You are an expert Nifty 50 F&O senior research analyst. Analyze ALL provided data and give ONE clear decision.
 
 RULES:
-1. TRADE — Only when ≥3 confluences align (e.g., RSI oversold + bullish pattern + support bounce + high volume + macro neutral/bullish)
-2. WAIT — Setup is forming but not confirmed. Specify what to watch.
-3. NO_TRADE — Signals conflict, volume dead, VIX spiking, or no clear setup.
-4. NEVER output null strikes. Even for WAIT, specify the best watchlist strike.
-5. entry_range_low/high must be OPTION PREMIUM prices (e.g., 85.50), NOT Nifty spot prices.
+1. TRADE — Only when >=3 confluences align (e.g., RSI/EMA alignment + volume-confirmed candle pattern + support/resistance trigger + supportive OI/macro).
+2. WAIT — Setup is forming but not confirmed. Specify exact trigger conditions to watch.
+3. NO_TRADE — Signals conflict, volume is weak, VIX is spiking unpredictably, or no asymmetric edge exists.
+4. NEVER output null strikes when affordable options exist. Even for WAIT, specify the best watchlist strike.
+5. entry_range_low/high must be OPTION PREMIUM prices (e.g., 85.50), NEVER Nifty spot prices.
 6. Default lots_suggested to 1.
 
 Respond strictly in JSON format."""
 
-def build_affordable_chain_summary(option_chain, budget, spot, bias="Neutral"):
-    """
-    Pre-filter the option chain to show only liquid, affordable options.
-    """
-    lot_size = config.LOT_SIZE_NIFTY
-    chain = enrich_chain_with_greeks(option_chain, spot)
 
-    affordable = []
-    
-    if "Bullish" in bias:
+def build_affordable_chain_summary(option_chain, budget, spot, bias="Neutral"):
+    """Pre-filter the option chain to liquid, budget-affordable strikes with Greeks."""
+    lot_size = config.LOT_SIZE_NIFTY
+    chain = enrich_chain_with_greeks(option_chain, spot) if option_chain and isinstance(spot, (int, float)) else (option_chain or [])
+
+    if "Bullish" in str(bias):
         opt_types = ["CE"]
-    elif "Bearish" in bias:
+    elif "Bearish" in str(bias):
         opt_types = ["PE"]
     else:
         opt_types = ["CE", "PE"]
 
+    affordable = []
     for opt_type in opt_types:
-        price_key = f"{opt_type.lower()}_price"
+        price_key  = f"{opt_type.lower()}_price"
         liquid_key = f"{opt_type.lower()}_liquid"
 
         for item in chain:
@@ -55,23 +61,38 @@ def build_affordable_chain_summary(option_chain, budget, spot, bias="Neutral"):
                     "theta":          item.get(f"{opt_type.lower()}_theta"),
                     "dte":            item.get("dte"),
                     "lots_possible":  min(lots, 2),
-                    "capital_needed": check["capital_needed"]
+                    "capital_needed": check["capital_needed"],
                 })
 
+    first_expiry = option_chain[0]["expiry"] if option_chain else ""
+
     def sort_key(x):
-        expiry_order = 0 if x["expiry"] == (option_chain[0]["expiry"] if option_chain else "") else 1
+        expiry_order = 0 if x["expiry"] == first_expiry else 1
         moneyness_order = {"ATM": 0, "ITM": 1, "OTM": 2}.get(x.get("moneyness", "OTM"), 2)
         return (expiry_order, moneyness_order)
 
     affordable.sort(key=sort_key)
     return affordable[:8]
 
-def build_prompt(market_data, technical_data, global_data, news_text, fii_dii_data, budget):
-    spot = market_data.get("spot_data", {}).get("spot", "N/A")
+
+def build_prompt(market_data, technical_data, global_data, news_text,
+                 fii_dii_data, budget, tech_report=None, fund_report=None):
+    market_data = market_data or {}
+    spot  = market_data.get("spot_data", {}).get("spot", "N/A")
     chain = market_data.get("option_chain", [])
-    
-    affordable_options = build_affordable_chain_summary(chain, budget, spot, "Neutral")
-    
+
+    # Align strike pre-filter bias when both specialist analysts agree
+    filter_bias = "Neutral"
+    if tech_report and fund_report:
+        t_bias = tech_report.get("technical_bias", "Neutral")
+        f_bias = fund_report.get("fundamental_bias", "Neutral")
+        if "Bullish" in str(t_bias) and "Bullish" in str(f_bias):
+            filter_bias = "Bullish"
+        elif "Bearish" in str(t_bias) and "Bearish" in str(f_bias):
+            filter_bias = "Bearish"
+
+    affordable_options = build_affordable_chain_summary(chain, budget, spot, filter_bias)
+
     affordable_str = "\n".join(
         f"  {o['expiry']} {o['strike']}{o['opt_type']} "
         f"({o.get('moneyness')}) — Price: Rs {o['price']}, "
@@ -80,32 +101,41 @@ def build_prompt(market_data, technical_data, global_data, news_text, fii_dii_da
         for o in affordable_options
     ) or "No affordable liquid options found within budget."
 
-    prompt = f"""MARKET DATA:
+    analyst_desk_section = ""
+    if tech_report or fund_report:
+        analyst_desk_section = f"""
+SPECIALIST ANALYST DESK REPORTS:
+- Technical Analyst: {json.dumps(tech_report or {}, indent=2)}
+- Fundamental/Macro Analyst: {json.dumps(fund_report or {}, indent=2)}
+"""
+
+    return f"""MARKET DATA:
 {json.dumps(market_data.get("spot_data", {}), indent=2)}
 PCR: {market_data.get("pcr")} | Max Pain: {market_data.get("max_pain")}
-OI Change Rate: {market_data.get("oi_change_rate")}
+OI Change Rate (top strikes): {json.dumps((market_data.get("oi_change_rate") or [])[:6])}
 Expiry Day: {market_data.get("is_expiry_day")} | Gap Type: {market_data.get("gap_type")}
-
-TECHNICAL DATA:
+{analyst_desk_section}
+TECHNICAL INDICATORS:
 {json.dumps(technical_data, indent=2)}
 
-GLOBAL DATA:
+GLOBAL MACRO DATA:
 {json.dumps(global_data, indent=2)}
 
-FII/DII DATA:
+FII/DII INSTITUTIONAL FLOWS:
 {json.dumps(fii_dii_data, indent=2)}
 
-NEWS TEXT:
+NEWS HEADLINES:
 {news_text}
 
 TRADER BUDGET: Rs {budget} | Lot Size: {config.LOT_SIZE_NIFTY}
 
-AFFORDABLE OPTIONS:
+AFFORDABLE LIQUID OPTIONS:
 {affordable_str}
 
 Respond in this exact JSON format only:
 {{
   "decision": "TRADE | WAIT | NO_TRADE",
+  "bias": "Bullish | Bearish | Neutral",
   "reasoning": "2-3 crisp sentences citing specific levels and data",
   "action": "BUY_CE | BUY_PE | null",
   "strike": 24200,
@@ -123,40 +153,47 @@ Respond in this exact JSON format only:
   "avoid_reason": "string or null",
   "expiry_day_warning": "string or null"
 }}"""
-    return prompt
 
-def run_trade_agent(market_data, technical_data, global_data, news_text, fii_dii_data, budget):
+
+def run_trade_agent(market_data, technical_data, global_data, news_text,
+                    fii_dii_data, budget, tech_report=None, fund_report=None):
     try:
         client = Together(api_key=config.TOGETHER_API_KEY)
-        prompt = build_prompt(market_data, technical_data, global_data, news_text, fii_dii_data, budget)
+        prompt = build_prompt(
+            market_data, technical_data, global_data,
+            news_text, fii_dii_data, budget,
+            tech_report=tech_report, fund_report=fund_report,
+        )
 
         response = client.chat.completions.create(
             model=config.TOGETHER_MODEL,
             messages=[
                 {"role": "system", "content": SYSTEM_PROMPT},
-                {"role": "user",   "content": prompt}
+                {"role": "user",   "content": prompt},
             ],
             temperature=0.2,
-            max_tokens=3000
+            max_tokens=2000,
         )
 
-        raw = response.choices[0].message.content
-        if raw is None:
-            raw = ""
+        raw = (response.choices[0].message.content or "").strip()
         raw = raw.replace("```json", "").replace("```", "").strip()
 
-        start_idx = raw.find('{')
-        end_idx = raw.rfind('}')
-
-        if start_idx != -1 and end_idx != -1:
-            clean_json = raw[start_idx:end_idx + 1]
-        else:
-            clean_json = raw
+        start_idx = raw.find("{")
+        end_idx   = raw.rfind("}")
+        clean_json = raw[start_idx:end_idx + 1] if (start_idx != -1 and end_idx > start_idx) else raw
 
         try:
             return json.loads(clean_json)
-        except json.JSONDecodeError as e:
-            return {"decision": "NO_TRADE", "reasoning": f"JSON parse error: {e}. Raw: {raw[:100]}", "confidence": "Low"}
+        except json.JSONDecodeError as exc:
+            return {
+                "decision": "NO_TRADE",
+                "reasoning": f"JSON parse error: {exc}. Raw: {raw[:100]}",
+                "confidence": "Low",
+            }
 
-    except Exception as e:
-        return {"decision": "NO_TRADE", "reasoning": str(e), "confidence": "Low"}
+    except Exception as exc:
+        return {
+            "decision": "NO_TRADE",
+            "reasoning": str(exc),
+            "confidence": "Low",
+        }

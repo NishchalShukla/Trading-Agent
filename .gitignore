@@ -1,27 +1,40 @@
-# Environments
+# Environments & Secrets
 .env
-.venv
+.env.*
+!.env.example
+.venv/
 env/
 venv/
 ENV/
+.streamlit/secrets.toml
 
-# Python compiled
+# Python bytecode & packaging
 __pycache__/
 *.py[cod]
 *$py.class
+*.egg-info/
+dist/
+build/
 
-# Logs
+# Testing & linting caches
+.pytest_cache/
+.coverage
+htmlcov/
+.ruff_cache/
+.mypy_cache/
+
+# Runtime logs & local state
 logs/
 *.log
-
-# Data
 data/
 *.csv
 *.sqlite3
 
-# OS generated files
+# OS & editor files
 .DS_Store
 .DS_Store?
 ._*
 .Spotlight-V100
 .Trashes
+.idea/
+.vscode/

@@ -1,19 +1,33 @@
 """
-ai_signal.py  (v4)
-Simplified orchestrator — routes to trade_agent or position_agent.
-No more asyncio or ThreadPoolExecutor. One agent, one LLM call, one decision.
+ai_signal.py
+AI Decision Orchestrator for Nifty F&O Signal Workstation.
+
+Supports two operating modes:
+  1. Position Management Mode (when holding an open trade):
+       Routes directly to `position_agent` -> HOLD / WAIT / TRAIL / PARTIAL_EXIT / EXIT.
+  2. Scanning Mode (when flat / looking for an asymmetric setup):
+       - Multi-Agent Desk Mode (`multi_agent=True`): Runs `technical_agent` and
+         `fundamental_agent` concurrently via `ThreadPoolExecutor` (staggered by
+         1.0s to prevent provider burst throttling), then feeds both structured
+         reports into `trade_agent` for final synthesis.
+       - Streamlined Mode (`multi_agent=False`): Single-pass `trade_agent` call.
 """
 
+from concurrent.futures import ThreadPoolExecutor
+import logging
+import time
+
 import config
-from agents.trade_agent    import run_trade_agent
+from agents.fundamental_agent import run_fundamental_agent
 from agents.position_agent import run_position_agent
+from agents.technical_agent import run_technical_agent
+from agents.trade_agent import run_trade_agent
+
+logger = logging.getLogger(__name__)
 
 
 def _get_current_option_price(position, market_data):
-    """
-    Look up the live premium for the held option from the option chain.
-    Matches by strike + expiry + option type.
-    """
+    """Look up live option LTP from the active chain by strike + expiry + side."""
     chain  = market_data.get("option_chain", []) if market_data else []
     strike = position.get("strike")
     expiry = position.get("expiry")
@@ -24,52 +38,69 @@ def _get_current_option_price(position, market_data):
     for item in chain:
         if item["strike"] == strike and item["expiry"] == expiry:
             price = item.get(f"{opt_type}_price")
-            if price:
+            if price is not None:
                 return price
     return None
 
 
-def get_decision(market_data, technical_data, global_data,
-                 news_text, fii_dii_data, budget, position=None):
-    """
-    Single entry point for all AI decisions.
+def _run_specialist_desk(market_data, technical_data, global_data, news_text, fii_dii_data):
+    """Run Technical and Fundamental specialist agents concurrently."""
+    def _delayed_fundamental():
+        time.sleep(1.0)  # Gentle stagger to avoid concurrent API burst rate limits
+        return run_fundamental_agent(global_data, news_text, fii_dii_data)
 
-    Args:
-        market_data:    Full market snapshot from market_data.py
-        technical_data: RSI, EMA, patterns from candle_analysis.py
-        global_data:    US markets, VIX from global_data.py
-        news_text:      Formatted headlines from news_fetcher.py
-        fii_dii_data:   FII/DII flows from fii_dii_data.py
-        budget:         Available capital in Rs
-        position:       Open position dict (from paper_trading) or None
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        tech_future = pool.submit(run_technical_agent, technical_data, market_data or {})
+        fund_future = pool.submit(_delayed_fundamental)
+        tech_report = tech_future.result()
+        fund_report = fund_future.result()
+
+    return tech_report, fund_report
+
+
+def get_decision(market_data, technical_data, global_data,
+                 news_text, fii_dii_data, budget, position=None, multi_agent=None):
+    """
+    Single entry point for all AI trading decisions.
 
     Returns:
-        dict — either a trade decision (TRADE/WAIT/NO_TRADE)
-               or a position directive (HOLD/WAIT/TRAIL/PARTIAL_EXIT/EXIT)
+        dict — either a scanning decision (`_mode="scanning"`, `decision="TRADE|WAIT|NO_TRADE"`)
+               or a position directive (`_mode="position"`, `directive="HOLD|WAIT|TRAIL|PARTIAL_EXIT|EXIT"`).
     """
+    use_multi_agent = config.MULTI_AGENT_MODE if multi_agent is None else bool(multi_agent)
+
     try:
         if position and position.get("action"):
-            # ── POSITION MANAGEMENT MODE ──
             current_price = _get_current_option_price(position, market_data)
             result = run_position_agent(
-                position, market_data, technical_data, current_price
+                position, market_data or {}, technical_data, current_price
             )
             result["_mode"] = "position"
             return result
-        else:
-            # ── SCANNING MODE ──
-            result = run_trade_agent(
-                market_data, technical_data, global_data,
-                news_text, fii_dii_data, budget
-            )
-            result["_mode"] = "scanning"
-            return result
 
-    except Exception as e:
-        import traceback; traceback.print_exc()
+        tech_report, fund_report = None, None
+        if use_multi_agent:
+            tech_report, fund_report = _run_specialist_desk(
+                market_data, technical_data, global_data, news_text, fii_dii_data
+            )
+
+        result = run_trade_agent(
+            market_data, technical_data, global_data,
+            news_text, fii_dii_data, budget,
+            tech_report=tech_report, fund_report=fund_report,
+        )
+        result["_mode"] = "scanning"
+        if tech_report:
+            result["_tech_report"] = tech_report
+        if fund_report:
+            result["_fund_report"] = fund_report
+        return result
+
+    except Exception as exc:
+        logger.exception("Orchestrator error: %s", exc)
         return {
-            "_mode":     "scanning",
-            "decision":  "NO_TRADE",
-            "reasoning": f"Orchestrator error: {e}",
-            "confidence": "Low"
+            "_mode":      "scanning",
+            "decision":   "NO_TRADE",
+            "reasoning":  f"Orchestrator error: {exc}",
+            "confidence": "Low",
         }

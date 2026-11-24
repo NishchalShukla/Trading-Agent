@@ -82,7 +82,7 @@ def run_technical_agent(technical_data, market_data):
             max_tokens=500
         )
 
-        raw = response.choices[0].message.content.strip()
+        raw = (response.choices[0].message.content or "").strip()
 
         raw = raw.replace("```json", "").replace("```", "").strip()
 

@@ -1,112 +1,61 @@
 """
 candle_analysis.py
-Fetches Nifty candle data from Angel One SmartAPI (NOT yfinance — yfinance NSE data is delayed).
-Calculates RSI, EMA, support/resistance, candle patterns, and multi-timeframe trend.
+Fetches live Nifty intraday candles from Angel One SmartAPI (5m and 15m).
+Computes RSI(14), EMA(20/50), rolling support/resistance, volume-confirmed
+candlestick patterns, and IST session time-of-day reliability context.
 """
 
-import pandas as pd
-import numpy as np
+import logging
 import time
-from datetime import datetime, timedelta
+from datetime import timedelta
+
+import pandas as pd
+
 import config
 from angel_auth import get_angel_session
 
+logger = logging.getLogger(__name__)
 
-# def get_candles_from_angel(smart_api, interval="FIVE_MINUTE", days=1):
-#     """
-#     Fetch Nifty candle data from Angel One.
-#     interval options: ONE_MINUTE, FIVE_MINUTE, FIFTEEN_MINUTE, ONE_HOUR, ONE_DAY
-#     Returns a pandas DataFrame with columns: timestamp, open, high, low, close, volume
-#     """
-#     try:
-#         from_date = (datetime.now() - timedelta(days=days + 1)).strftime("%Y-%m-%d %H:%M")
-#         to_date   = datetime.now().strftime("%Y-%m-%d %H:%M")
-
-#         params = {
-#             "exchange":    "NSE",
-#             "symboltoken": config.NIFTY_TOKEN,
-#             "interval":    interval,
-#             "fromdate":    from_date,
-#             "todate":      to_date
-#         }
-#         # Small delay - avoids "exceeding access rate" when called right after
-#         # the option chain fetch has already used up part of the rate limit window
-#         time.sleep(0.5)
-#         time.sleep(3)  # Angel One historical API rate limit - needs bigger gap
-#         data = smart_api.getCandleData(params)
-
-#         if data.get("status") is False:
-#             print(f"Candle fetch error: {data.get('message')}")
-#             return None
-
-#         if data.get("status") is False:
-#             print(f"Candle fetch error: {data.get('message')}")
-#             return None
-
-#         candles = data.get("data", [])
-
-#         if not candles:
-#             return None
-
-#         df = pd.DataFrame(candles, columns=["timestamp", "open", "high", "low", "close", "volume"])
-#         df["timestamp"] = pd.to_datetime(df["timestamp"])
-#         df = df.sort_values("timestamp").reset_index(drop=True)
-
-#         # Filter to market hours only 9:15 to 15:30
-#         df = df[
-#             (df["timestamp"].dt.time >= pd.Timestamp("09:15").time()) &
-#             (df["timestamp"].dt.time <= pd.Timestamp("15:30").time())
-#         ]
-#         return df
-
-#     except Exception as e:
-#         print(f"Error fetching candles from Angel One: {e}")
-#         return None
 
 def get_candles_from_angel(smart_api, interval="FIVE_MINUTE", days=1, retry_count=0):
-    """
-    Fetch Nifty candle data from Angel One with robust rate-limit & JSON error handling.
-    """
+    """Fetch Nifty OHLCV candles from Angel One with exponential retry backoff."""
     try:
-        from_date = (datetime.now() - timedelta(days=days + 1)).strftime("%Y-%m-%d %H:%M")
-        to_date   = datetime.now().strftime("%Y-%m-%d %H:%M")
+        now = config.now_ist()
+        from_date = (now - timedelta(days=days + 1)).strftime("%Y-%m-%d %H:%M")
+        to_date   = now.strftime("%Y-%m-%d %H:%M")
 
         params = {
             "exchange":    "NSE",
             "symboltoken": config.NIFTY_TOKEN,
             "interval":    interval,
             "fromdate":    from_date,
-            "todate":      to_date
+            "todate":      to_date,
         }
 
-        # 1.0s gap ensures rate limit bucket resets after option chain fetching
         time.sleep(1.0)
-        
+
         try:
             data = smart_api.getCandleData(params)
         except Exception as api_err:
-            # Handles raw string/HTML rate-limit responses from Angel One
             if retry_count < 3:
                 wait_time = (retry_count + 1) * 3
-                print(f"⚠️ Candle API rate-limited ({api_err}). Retrying in {wait_time}s (Attempt {retry_count + 1}/3)...")
+                logger.warning("Candle API rate-limited (%s). Retrying in %ds...", api_err, wait_time)
                 time.sleep(wait_time)
                 return get_candles_from_angel(smart_api, interval, days, retry_count + 1)
-            print(f"Candle API error after retries: {api_err}")
+            logger.error("Candle API error after retries: %s", api_err)
             return None
 
         if isinstance(data, dict) and data.get("status") is False:
-            error_code = data.get("errorcode", "")
             message = data.get("message", "")
             if retry_count < 3:
                 wait_time = (retry_count + 1) * 3
-                print(f" Candle fetch rejected ({message}). Retrying in {wait_time}s...")
+                logger.warning("Candle fetch rejected (%s). Retrying in %ds...", message, wait_time)
                 time.sleep(wait_time)
                 return get_candles_from_angel(smart_api, interval, days, retry_count + 1)
-            print(f"Candle fetch error: {message}")
+            logger.error("Candle fetch error: %s", message)
             return None
 
         candles = data.get("data", []) if isinstance(data, dict) else []
-
         if not candles:
             return None
 
@@ -114,37 +63,50 @@ def get_candles_from_angel(smart_api, interval="FIVE_MINUTE", days=1, retry_coun
         df["timestamp"] = pd.to_datetime(df["timestamp"])
         df = df.sort_values("timestamp").reset_index(drop=True)
 
-        # Filter to NSE market hours (9:15 to 15:30)
+        # Filter strictly to NSE regular trading hours (09:15–15:30 IST)
         df = df[
-            (df["timestamp"].dt.time >= pd.Timestamp("09:15").time()) &
-            (df["timestamp"].dt.time <= pd.Timestamp("15:30").time())
+            (df["timestamp"].dt.time >= pd.Timestamp("09:15").time())
+            & (df["timestamp"].dt.time <= pd.Timestamp("15:30").time())
         ]
         return df
 
-    except Exception as e:
-        print(f"Error processing candles: {e}")
+    except Exception as exc:
+        logger.error("Error processing candles: %s", exc)
         return None
 
-# ── Technical indicators ──
+
+# ── Technical Indicators ──
 
 def calculate_rsi(close, period=14):
-    """Relative Strength Index."""
+    """Calculate Relative Strength Index (RSI) with zero-loss guard."""
+    if close is None or len(close) < period + 1:
+        return None
     delta = close.diff()
-    gain  = delta.where(delta > 0, 0).rolling(period).mean()
-    loss  = (-delta.where(delta < 0, 0)).rolling(period).mean()
-    rs    = gain / loss
-    rsi   = 100 - (100 / (1 + rs))
-    return round(float(rsi.iloc[-1]), 2) if not rsi.empty and not pd.isna(rsi.iloc[-1]) else None
+    gain  = delta.where(delta > 0, 0.0).rolling(period).mean()
+    loss  = (-delta.where(delta < 0, 0.0)).rolling(period).mean()
+
+    last_gain = gain.iloc[-1]
+    last_loss = loss.iloc[-1]
+    if pd.isna(last_gain) or pd.isna(last_loss):
+        return None
+    if last_loss == 0:
+        return 100.0 if last_gain > 0 else 50.0
+
+    rs = last_gain / last_loss
+    rsi = 100.0 - (100.0 / (1.0 + rs))
+    return round(float(rsi), 2)
 
 
 def calculate_ema(close, period):
-    """Exponential Moving Average."""
+    """Calculate Exponential Moving Average (EMA)."""
+    if close is None or close.empty:
+        return None
     ema = close.ewm(span=period, adjust=False).mean()
     return round(float(ema.iloc[-1]), 2) if not ema.empty else None
 
 
 def detect_support_resistance(df, lookback=30):
-    """Simple support/resistance from recent high/low."""
+    """Identify rolling support and resistance from recent swing lows/highs."""
     if df is None or len(df) < lookback:
         return None, None
     recent = df.tail(lookback)
@@ -152,29 +114,25 @@ def detect_support_resistance(df, lookback=30):
 
 
 def detect_trend(df, short=5):
-    """Basic trend from last few candle closes."""
+    """Classify short-term price trend over the last N candles."""
     if df is None or len(df) < short:
         return "Unknown"
     closes = df["close"].tail(short)
     change_pct = ((closes.iloc[-1] - closes.iloc[0]) / closes.iloc[0]) * 100
     if change_pct > 0.2:
         return "Bullish"
-    elif change_pct < -0.2:
+    if change_pct < -0.2:
         return "Bearish"
     return "Sideways"
 
 
-# ── Candle pattern detection ──
-
-# ── Candle pattern detection ──
+# ── Volume-Confirmed Candlestick Patterns ──
 
 def detect_candle_patterns(df):
     """
-    Detect common single-candle patterns on the last 3 candles.
-    Returns list of detected pattern names — fed to technical agent.
-    Updated: Added Volume Confirmation to filter out low-volume traps.
+    Detect classic reversal and momentum candlestick patterns on the latest 3 bars.
+    Directional patterns require volume above the 10-period average to filter fakeouts.
     """
-    # Increased minimum check to 10 so we can calculate a 10-candle volume average
     if df is None or len(df) < 10:
         return ["Insufficient data"]
 
@@ -188,27 +146,22 @@ def detect_candle_patterns(df):
     upper_wick   = last["high"] - max(last["open"], last["close"])
     lower_wick   = min(last["open"], last["close"]) - last["low"]
 
-    # ── VOLUME CONFIRMATION MATH ──
-    avg_vol_10 = df["volume"].tail(10).mean()
+    avg_vol_10  = df["volume"].tail(10).mean()
     high_volume = last["volume"] > avg_vol_10
 
-    # Doji — body is tiny relative to range. (Indecision doesn't require high volume)
     if candle_range > 0 and body / candle_range < 0.1:
         patterns.append("Doji — indecision, wait for confirmation")
 
-    # Hammer — long lower wick, small body, at bottom (Needs Volume)
     if (lower_wick > 2 * body and upper_wick < body
             and last["close"] < df["close"].tail(10).mean()
             and high_volume):
         patterns.append("Hammer (High Vol) — potential bullish reversal")
 
-    # Shooting star — long upper wick, small body, at top (Needs Volume)
     if (upper_wick > 2 * body and lower_wick < body
             and last["close"] > df["close"].tail(10).mean()
             and high_volume):
         patterns.append("Shooting star (High Vol) — potential bearish reversal")
 
-    # Bullish engulfing (Needs Volume)
     if (prev["close"] < prev["open"]
             and last["close"] > last["open"]
             and last["close"] > prev["open"]
@@ -216,7 +169,6 @@ def detect_candle_patterns(df):
             and high_volume):
         patterns.append("Bullish engulfing (High Vol) — strong bullish signal")
 
-    # Bearish engulfing (Needs Volume)
     if (prev["close"] > prev["open"]
             and last["close"] < last["open"]
             and last["open"] > prev["close"]
@@ -224,14 +176,12 @@ def detect_candle_patterns(df):
             and high_volume):
         patterns.append("Bearish engulfing (High Vol) — strong bearish signal")
 
-    # Three consecutive bullish candles (Momentum needs Volume)
     if (prev2["close"] > prev2["open"]
             and prev["close"] > prev["open"]
             and last["close"] > last["open"]
             and high_volume):
         patterns.append("Three white soldiers (High Vol) — momentum bullish")
 
-    # Three consecutive bearish candles (Momentum needs Volume)
     if (prev2["close"] < prev2["open"]
             and prev["close"] < prev["open"]
             and last["close"] < last["open"]
@@ -241,85 +191,78 @@ def detect_candle_patterns(df):
     return patterns if patterns else ["No strong pattern detected (or low volume)"]
 
 
-# ── Time-of-day confidence weighting ──
+# ── IST Session Time-of-Day Context ──
 
-def get_time_of_day_context():
-    """
-    Returns context about current session period and its reliability.
-    Markets behave very differently across the day — this feeds into agent confidence.
-    """
-    now = datetime.now().time()
+def get_time_of_day_context(current_time=None):
+    """Return NSE session regime and signal reliability window in IST."""
+    now = current_time or config.now_ist().time()
 
     if now < pd.Timestamp("09:30").time():
         return {
-            "period":     "Opening volatility (9:15-9:30)",
+            "period":      "Opening volatility (9:15-9:30)",
             "reliability": "Low — avoid entry in first 15 minutes, fakeouts common",
-            "suggested":  "Wait and observe"
+            "suggested":   "Wait and observe",
         }
-    elif now < pd.Timestamp("10:00").time():
+    if now < pd.Timestamp("10:00").time():
         return {
-            "period":     "Early session (9:30-10:00)",
+            "period":      "Early session (9:30-10:00)",
             "reliability": "Medium — trend starting to establish",
-            "suggested":  "Enter only on confirmed breakout with volume"
+            "suggested":   "Enter only on confirmed breakout with volume",
         }
-    elif now < pd.Timestamp("13:30").time():
+    if now < pd.Timestamp("13:30").time():
         return {
-            "period":     "Mid-session (10:00-13:30)",
+            "period":      "Mid-session (10:00-13:30)",
             "reliability": "High — most reliable signals of the day",
-            "suggested":  "Best window for entering trades"
+            "suggested":   "Best window for entering trades",
         }
-    elif now < pd.Timestamp("14:30").time():
+    if now < pd.Timestamp("14:30").time():
         return {
-            "period":     "Afternoon lull (13:30-14:30)",
+            "period":      "Afternoon lull (13:30-14:30)",
             "reliability": "Low — range-bound, low volume, choppy",
-            "suggested":  "Avoid new entries unless strong catalyst"
+            "suggested":   "Avoid new entries unless strong catalyst",
         }
-    else:
-        return {
-            "period":     "Closing session (14:30-15:30)",
-            "reliability": "Medium — squaring off activity, can see sharp moves",
-            "suggested":  "For positional exit only, not new entry"
-        }
+    return {
+        "period":      "Closing session (14:30-15:30)",
+        "reliability": "Medium — squaring off activity, can see sharp moves",
+        "suggested":   "For positional exit only, not new entry",
+    }
 
-
-# ── Multi-timeframe snapshot ──
 
 def get_technical_snapshot(smart_api=None):
-    """
-    Master function — fetches candles and returns full technical analysis.
-    Covers 5-minute (intraday) and 15-minute (short-term trend) timeframes.
-    """
+    """Fetch 5m and 15m candles and return the complete technical snapshot."""
     if smart_api is None:
         smart_api = get_angel_session()
     if smart_api is None:
         return None
 
-    # Primary: 5-minute candles
-    df_5m  = get_candles_from_angel(smart_api, interval="FIVE_MINUTE", days=2)
-    time.sleep(0.5)  # reduced delay between historical calls
+    df_5m = get_candles_from_angel(smart_api, interval="FIVE_MINUTE", days=2)
+    time.sleep(0.5)
     df_15m = get_candles_from_angel(smart_api, interval="FIFTEEN_MINUTE", days=3)
 
     if df_5m is None or df_5m.empty:
         return None
 
-    support_5m, resistance_5m   = detect_support_resistance(df_5m, lookback=30)
-    support_15m, resistance_15m = detect_support_resistance(df_15m, lookback=20) if df_15m is not None else (None, None)
+    support_5m, resistance_5m = detect_support_resistance(df_5m, lookback=30)
+    support_15m, resistance_15m = (
+        detect_support_resistance(df_15m, lookback=20)
+        if df_15m is not None else (None, None)
+    )
 
     last_candle = df_5m.iloc[-1]
 
     return {
-        "current_price":      round(float(last_candle["close"]), 2),
-        "rsi_5m":             calculate_rsi(df_5m["close"]),
-        "ema_20_5m":          calculate_ema(df_5m["close"], 20),
-        "ema_50_5m":          calculate_ema(df_5m["close"], 50),
-        "trend_5m":           detect_trend(df_5m),
-        "trend_15m":          detect_trend(df_15m) if df_15m is not None else "Unavailable",
-        "support_5m":         support_5m,
-        "resistance_5m":      resistance_5m,
-        "support_15m":        support_15m,
-        "resistance_15m":     resistance_15m,
-        "candle_patterns":    detect_candle_patterns(df_5m),
-        "time_context":       get_time_of_day_context()
+        "current_price":   round(float(last_candle["close"]), 2),
+        "rsi_5m":          calculate_rsi(df_5m["close"]),
+        "ema_20_5m":       calculate_ema(df_5m["close"], 20),
+        "ema_50_5m":       calculate_ema(df_5m["close"], 50),
+        "trend_5m":        detect_trend(df_5m),
+        "trend_15m":       detect_trend(df_15m) if df_15m is not None else "Unavailable",
+        "support_5m":      support_5m,
+        "resistance_5m":   resistance_5m,
+        "support_15m":     support_15m,
+        "resistance_15m":  resistance_15m,
+        "candle_patterns": detect_candle_patterns(df_5m),
+        "time_context":    get_time_of_day_context(),
     }
 
 
@@ -329,4 +272,4 @@ if __name__ == "__main__":
         for k, v in snap.items():
             print(f"{k}: {v}")
     else:
-        print("Failed — check Angel One credentials")
+        print("Failed — check Angel One credentials in .env")

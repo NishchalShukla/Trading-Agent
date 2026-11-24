@@ -1,108 +1,106 @@
 """
 greeks_calculator.py
-Extracts or calculates options Greeks for each strike in the option chain.
-Delta, Theta, Gamma, Implied Volatility (IV).
-
-Priority order:
-1. Use IV from Angel One directly if returned in option chain data
-2. If not available, calculate using Black-Scholes via mibian library
+Computes Black-Scholes options Greeks (Delta, Theta, Gamma, Vega) for each strike
+using Angel One Implied Volatility (IV) and `mibian`, with deterministic moneyness
+delta fallback when IV or `mibian` is unavailable.
 """
 
-import math
+import logging
 from datetime import datetime
+
 import config
+
+logger = logging.getLogger(__name__)
 
 try:
     import mibian
     MIBIAN_AVAILABLE = True
 except ImportError:
     MIBIAN_AVAILABLE = False
-    print("mibian not installed. Run: pip install mibian")
-    print("Falling back to simplified Greek estimates.")
+    logger.warning("mibian not installed; falling back to simplified Greek estimates.")
 
 
-RISK_FREE_RATE = 6.5    # RBI repo rate approximate — update periodically
+RISK_FREE_RATE = 6.5  # Approximate RBI repo rate (%)
 
 
-def days_to_expiry(expiry_str):
+def days_to_expiry(expiry_str, reference_date=None):
     """
-    Calculate calendar days from now to expiry with multi-format fallback parsing.
-    Supports DDMMMYY, DDMMMYYYY, and DD-MMM-YYYY.
+    Calculate calendar days from IST today to expiry.
+    Supports DDMMMYY, DDMMMYYYY, and DD-MMM-YYYY formats.
     """
     if not expiry_str:
         return 7
 
+    today = reference_date or config.now_ist().date()
     date_formats = ["%d%b%y", "%d%b%Y", "%d-%b-%Y"]
     for fmt in date_formats:
         try:
-            expiry_date = datetime.strptime(expiry_str, fmt)
-            delta = (expiry_date - datetime.now()).days
+            expiry_date = datetime.strptime(expiry_str.upper(), fmt).date()
+            delta = (expiry_date - today).days
             return max(delta, 0)
         except ValueError:
             continue
 
-    return 7  # Safe default fallback # fallback — assume 1 week # fallback — assume 1 week  # fallback — assume 1 week
+    return 7
 
 
 def bs_greeks(spot, strike, days, iv_pct, option_type="CE"):
     """
-    Calculate Greeks using Black-Scholes via mibian.
-    iv_pct: implied volatility in percentage (e.g. 14.5 for 14.5%)
-    option_type: "CE" or "PE"
-    Returns dict of delta, theta, gamma or None if mibian unavailable.
+    Calculate Black-Scholes Greeks via mibian.
+    Uses 0.5 day on expiry day (days == 0) so intraday 0DTE Greeks remain valid.
     """
-    if not MIBIAN_AVAILABLE or days <= 0:
+    if not MIBIAN_AVAILABLE or days < 0 or not iv_pct or iv_pct <= 0:
         return None
+
+    effective_days = days if days > 0 else 0.5
     try:
         bs = mibian.BS(
-            [spot, strike, RISK_FREE_RATE, days],
-            volatility=iv_pct
+            [spot, strike, RISK_FREE_RATE, effective_days],
+            volatility=iv_pct,
         )
-        if option_type == "CE":
+        if option_type.upper() == "CE":
             return {
                 "delta": round(bs.callDelta, 4),
                 "theta": round(bs.callTheta, 2),
                 "gamma": round(bs.gamma, 6),
-                "vega":  round(bs.vega, 4)
+                "vega":  round(bs.vega, 4),
             }
-        else:
-            return {
-                "delta": round(bs.putDelta, 4),
-                "theta": round(bs.putTheta, 2),
-                "gamma": round(bs.gamma, 6),
-                "vega":  round(bs.vega, 4)
-            }
-    except Exception as e:
-        print(f"mibian error: {e}")
+        return {
+            "delta": round(bs.putDelta, 4),
+            "theta": round(bs.putTheta, 2),
+            "gamma": round(bs.gamma, 6),
+            "vega":  round(bs.vega, 4),
+        }
+    except Exception as exc:
+        logger.debug("mibian error: %s", exc)
         return None
 
 
 def simplified_delta(spot, strike, option_type="CE"):
     """
-    Simplified delta estimate when mibian is unavailable.
-    ATM delta ~0.5, ITM delta closer to 1, OTM closer to 0.
-    Not precise but useful as directional indicator.
+    Directional delta approximation when IV or mibian is unavailable:
+      - CE delta in [0.01, 0.99]  (ATM ~ +0.50)
+      - PE delta in [-0.99, -0.01] (ATM ~ -0.50)
     """
+    if not spot or spot <= 0:
+        return 0.5 if option_type.upper() == "CE" else -0.5
+
     moneyness = (spot - strike) / spot
-    if option_type == "CE":
+    if option_type.upper() == "CE":
         raw = 0.5 + moneyness * 5
-    else:
-        raw = -0.5 + moneyness * 5
-    return round(max(0.0, min(1.0, raw)), 2)
+        return round(max(0.01, min(0.99, raw)), 2)
+
+    raw = -0.5 + moneyness * 5
+    return round(max(-0.99, min(-0.01, raw)), 2)
 
 
 def enrich_chain_with_greeks(option_chain, spot):
-    """
-    Main function — takes raw option chain from market_data.py
-    and adds Greeks to each strike entry.
-    Mutates in place and also returns the enriched chain.
-    """
+    """Enrich option chain entries in-place with CE/PE Delta, Theta, Gamma, and DTE."""
     for item in option_chain:
-        strike  = item["strike"]
-        expiry  = item["expiry"]
-        dte     = days_to_expiry(expiry)
+        strike = item["strike"]
+        expiry = item["expiry"]
+        dte    = days_to_expiry(expiry)
 
-        # CE Greeks
         ce_iv = item.get("ce_iv")
         if ce_iv and MIBIAN_AVAILABLE:
             greeks = bs_greeks(spot, strike, dte, ce_iv, "CE")
@@ -114,7 +112,6 @@ def enrich_chain_with_greeks(option_chain, spot):
             item["ce_theta"] = None
             item["ce_gamma"] = None
 
-        # PE Greeks
         pe_iv = item.get("pe_iv")
         if pe_iv and MIBIAN_AVAILABLE:
             greeks = bs_greeks(spot, strike, dte, pe_iv, "PE")
@@ -132,10 +129,7 @@ def enrich_chain_with_greeks(option_chain, spot):
 
 
 def format_greeks_for_prompt(option_chain, spot):
-    """
-    Format top strikes with their Greeks into a clean string for AI prompts.
-    Only shows ATM ±2 strikes to keep prompt concise.
-    """
+    """Format ATM ± 2 strikes with Greeks into a concise prompt block."""
     atm = round(spot / 50) * 50
     relevant = [
         s for s in option_chain
@@ -144,29 +138,26 @@ def format_greeks_for_prompt(option_chain, spot):
 
     lines = []
     for s in relevant:
-        tag = " (ATM)" if s["is_atm"] else ""
-        ce_line = (
+        tag = " (ATM)" if s.get("is_atm") else ""
+        lines.append(
             f"  {s['expiry']} {s['strike']}CE{tag}: "
             f"Price={s.get('ce_price')}, Delta={s.get('ce_delta')}, "
             f"Theta={s.get('ce_theta')}, IV={s.get('ce_iv')}, "
             f"OI={s.get('ce_oi')}, Liquid={s.get('ce_liquid')}"
         )
-        pe_line = (
+        lines.append(
             f"  {s['expiry']} {s['strike']}PE{tag}: "
             f"Price={s.get('pe_price')}, Delta={s.get('pe_delta')}, "
             f"Theta={s.get('pe_theta')}, IV={s.get('pe_iv')}, "
             f"OI={s.get('pe_oi')}, Liquid={s.get('pe_liquid')}"
         )
-        lines.append(ce_line)
-        lines.append(pe_line)
 
     return "\n".join(lines) if lines else "Greeks data unavailable"
 
 
 if __name__ == "__main__":
-    print("greeks_calculator.py ready")
     if MIBIAN_AVAILABLE:
-        test = bs_greeks(24000, 24000, 7, 14.5, "CE")
-        print("Test ATM CE Greeks:", test)
+        print("Test ATM CE Greeks:", bs_greeks(24000, 24000, 7, 14.5, "CE"))
+        print("Test ATM PE Greeks:", bs_greeks(24000, 24000, 7, 14.5, "PE"))
     else:
-        print("Install mibian for full Greeks calculation: pip install mibian")
+        print("Simplified Delta ATM CE/PE:", simplified_delta(24000, 24000, "CE"), simplified_delta(24000, 24000, "PE"))

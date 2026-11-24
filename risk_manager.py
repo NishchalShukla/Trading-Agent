@@ -35,13 +35,13 @@ DAILY_LOSS_FILE = "data/daily_loss.json"
 # ── Daily Loss Tracking ──
 
 def _load_daily_loss():
-    """Load today's tracked loss from file."""
+    """Load today's tracked loss from file (IST date boundary)."""
     try:
+        today = config.now_ist().strftime("%Y-%m-%d")
         if not os.path.exists(DAILY_LOSS_FILE):
-            return {"date": "", "total_loss": 0.0}
-        with open(DAILY_LOSS_FILE) as f:
+            return {"date": today, "total_loss": 0.0}
+        with open(DAILY_LOSS_FILE, encoding="utf-8") as f:
             data = json.load(f)
-        today = datetime.now().strftime("%Y-%m-%d")
         if data.get("date") != today:
             return {"date": today, "total_loss": 0.0}
         return data
@@ -50,18 +50,17 @@ def _load_daily_loss():
 
 
 def _save_daily_loss(loss_data):
-    os.makedirs("data", exist_ok=True)
-    with open(DAILY_LOSS_FILE, "w") as f:
+    os.makedirs(os.path.dirname(DAILY_LOSS_FILE) or "data", exist_ok=True)
+    with open(DAILY_LOSS_FILE, "w", encoding="utf-8") as f:
         json.dump(loss_data, f)
 
 
 def record_loss(amount):
     """Record a loss for today — updates the daily cumulative loss counter."""
     data = _load_daily_loss()
-    data["date"]       = datetime.now().strftime("%Y-%m-%d")
+    data["date"]       = config.now_ist().strftime("%Y-%m-%d")
     data["total_loss"] = round(data["total_loss"] + abs(amount), 2)
     _save_daily_loss(data)
-    print(f"📉 Daily loss updated: Rs {data['total_loss']} / Rs {config.DAILY_LOSS_LIMIT}")
 
 
 def get_todays_loss():
